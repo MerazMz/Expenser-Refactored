@@ -23,16 +23,20 @@ import { AccountProvider } from "./src/context/AccountContext";
 import { RootNavigator } from "./src/navigation/RootNavigator";
 import { initializeAutoSync } from "./src/services/syncManager";
 import { getDatabase } from "./src/db/sqlite";
-import { initNotificationService } from "./src/services/notificationService";
+import { initNotificationService, triggerExpenseModalOpen } from "./src/services/notificationService";
+import { initShakeService } from "./src/services/shakeService";
 
 function MainApp() {
   const { isDark } = useAppTheme();
 
   useEffect(() => {
-    // Initialize SQLite database, Auto-Sync listener, and Notification Service on startup
+    // Initialize SQLite database, Auto-Sync listener, Notification Service, and Shake Service on startup
     getDatabase().then(() => {
       initializeAutoSync();
       initNotificationService();
+      initShakeService(() => {
+        triggerExpenseModalOpen();
+      });
     });
   }, []);
 

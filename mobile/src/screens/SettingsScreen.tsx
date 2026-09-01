@@ -29,7 +29,9 @@ import {
   Server,
   Bell,
   Clock,
+  Smartphone,
 } from "lucide-react-native";
+import { isShakeToAddEnabled, setShakeToAddEnabled } from "../services/shakeService";
 import * as XLSX from "xlsx";
 import * as FileSystem from "expo-file-system/legacy";
 import * as Sharing from "expo-sharing";
@@ -97,6 +99,7 @@ export const SettingsScreen: React.FC = () => {
   const [availableMonths, setAvailableMonths] = useState<string[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
   const [dailyReminder, setDailyReminder] = useState(true);
+  const [shakeEnabled, setShakeEnabled] = useState(true);
   const [reminderTime, setReminderTimeState] = useState<{ hour: number; minute: number }>({
     hour: 22,
     minute: 0,
@@ -130,11 +133,12 @@ export const SettingsScreen: React.FC = () => {
   const loadSettings = useCallback(async () => {
     if (!user) return;
     try {
-      const [data, months, reminderVal, timeVal] = await Promise.all([
+      const [data, months, reminderVal, timeVal, shakeVal] = await Promise.all([
         getLocalSettings(user.uid),
         getUserAvailableMonthsFromLocal(user.uid, activeAccount?.id),
         isDailyReminderEnabled(),
         getReminderTime(),
+        isShakeToAddEnabled(),
       ]);
 
       if (activeAccount) {
@@ -149,6 +153,7 @@ export const SettingsScreen: React.FC = () => {
       setAvailableMonths(months);
       setDailyReminder(reminderVal);
       setReminderTimeState(timeVal);
+      setShakeEnabled(shakeVal);
 
       const h = timeVal.hour % 12 === 0 ? 12 : timeVal.hour % 12;
       setSelectedHour(h);
@@ -167,6 +172,11 @@ export const SettingsScreen: React.FC = () => {
     if (user?.uid) {
       await syncDailyReminderStatus(user.uid, user.displayName || user.email);
     }
+  };
+
+  const handleToggleShake = async (value: boolean) => {
+    setShakeEnabled(value);
+    await setShakeToAddEnabled(value);
   };
 
   const handleOpenTimePicker = () => {
@@ -597,6 +607,27 @@ export const SettingsScreen: React.FC = () => {
               </TouchableOpacity>
             </>
           )}
+
+          <View style={[styles.divider, { backgroundColor: colors.cardBorder }]} />
+
+          {/* Shake to Add Expense Switch */}
+          <View style={styles.settingRow}>
+            <View style={styles.rowIconLabel}>
+              <Smartphone size={16} color="#10b981" style={{ marginRight: 10 }} />
+              <View>
+                <Text style={[styles.settingLabel, { color: colors.text }]}>Shake to Add</Text>
+                <Text style={[styles.settingSub, { color: colors.textMuted }]}>
+                  Shake phone anytime to log an expense
+                </Text>
+              </View>
+            </View>
+            <Switch
+              value={shakeEnabled}
+              onValueChange={handleToggleShake}
+              trackColor={{ false: "#e4dfd3", true: "#10b981" }}
+              thumbColor="#ffffff"
+            />
+          </View>
 
           <View style={[styles.divider, { backgroundColor: colors.cardBorder }]} />
 
