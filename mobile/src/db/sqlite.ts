@@ -1,5 +1,6 @@
 import * as SQLite from "expo-sqlite";
 import { format, subDays } from "date-fns";
+import type { ImportSource, Transaction, TransactionDirection } from "../transactions/types";
 
 export interface Account {
   id: string;
@@ -134,6 +135,51 @@ async function initDatabase(db: SQLite.SQLiteDatabase) {
       "key TEXT PRIMARY KEY, " +
       "value TEXT NOT NULL, " +
       "updatedAt TEXT NOT NULL)"
+  );
+
+  await db.execAsync(
+    "CREATE TABLE IF NOT EXISTS transactions (" +
+      "id TEXT PRIMARY KEY, " +
+      "userId TEXT NOT NULL, " +
+      "accountId TEXT NOT NULL, " +
+      "date TEXT NOT NULL, " +
+      "occurredAt TEXT NOT NULL, " +
+      "amount REAL NOT NULL, " +
+      "direction TEXT NOT NULL, " +
+      "counterparty TEXT NOT NULL DEFAULT '', " +
+      "method TEXT NOT NULL DEFAULT 'unknown', " +
+      "category TEXT NOT NULL DEFAULT 'Other', " +
+      "note TEXT NOT NULL DEFAULT '', " +
+      "source TEXT NOT NULL DEFAULT 'share_text', " +
+      "sourceApp TEXT, " +
+      "fingerprint TEXT NOT NULL, " +
+      "noteFragment TEXT NOT NULL DEFAULT '', " +
+      "appliedToExpense INTEGER NOT NULL DEFAULT 0, " +
+      "confidence REAL NOT NULL DEFAULT 0, " +
+      "synced INTEGER NOT NULL DEFAULT 0, " +
+      "createdAt TEXT NOT NULL, " +
+      "updatedAt TEXT NOT NULL)"
+  );
+
+  await db.execAsync(
+    "CREATE INDEX IF NOT EXISTS idx_transactions_user_date ON transactions(userId, accountId, date)"
+  );
+  await db.execAsync(
+    "CREATE INDEX IF NOT EXISTS idx_transactions_fingerprint ON transactions(userId, fingerprint)"
+  );
+
+  await db.execAsync(
+    "CREATE TABLE IF NOT EXISTS merchant_learning (" +
+      "userId TEXT NOT NULL, " +
+      "merchantKey TEXT NOT NULL, " +
+      "displayName TEXT NOT NULL DEFAULT '', " +
+      "category TEXT NOT NULL DEFAULT 'Other', " +
+      "noteTemplate TEXT NOT NULL DEFAULT '', " +
+      "uses INTEGER NOT NULL DEFAULT 1, " +
+      "lastUsedAt TEXT NOT NULL, " +
+      "synced INTEGER NOT NULL DEFAULT 0, " +
+      "updatedAt TEXT NOT NULL, " +
+      "PRIMARY KEY (userId, merchantKey))"
   );
 
   // Migration: Ensure legacy unique indexes on (userId, date) are dropped
@@ -721,6 +767,25 @@ export async function applyIncrementalSyncChanges(userId: string, changes: any[]
               ]
             );
           }
+        } else if (entityType === "transaction") {
+          if (operation === "delete") {
+            const local = await db.getFirstAsync<any>(
+              "SELECT * FROM transactions WHERE userId = ? AND (id = ? OR fingerprint = ?)",
+              [userId, entityId, entityId]
+            );
+            if (local) {
+              if (Number(local.appliedToExpense)) {
+                await mergeTransactionIntoDay(db, rowToTransaction(local), "revert");
+              }
+              await db.runAsync("DELETE FROM transactions WHERE id = ?", [local.id]);
+            }
+          } else if (operation === "upsert" || operation === "create" || operation === "update") {
+            await upsertTransactionFromServer(userId, data);
+          }
+        } else if (entityType === "learning") {
+          if (operation === "upsert" || operation === "create" || operation === "update") {
+            await upsertLearningFromServer(userId, data);
+          }
         } else if (entityType === "settings") {
           const set = data;
           await db.runAsync(
@@ -1014,5 +1079,525 @@ export async function markSettingsSynced(userId: string) {
 export async function markAccountSynced(id: string) {
   return await withSafeDb(async (db) => {
     await db.runAsync("UPDATE accounts SET synced = 1 WHERE id = ?", [id]);
+  });
+}
+
+// ----------------------------------------------------
+// Transaction Ledger (Smart Import)
+// ----------------------------------------------------
+// Imported payments live in the `transactions` ledger and are merged
+// additively into the daily aggregate row, which remains the source of
+// truth for the existing UI. `noteFragment` records the exact text each
+// transaction contributed to the day note so undo is lossless.
+
+export interface SaveTransactionInput {
+  userId: string;
+  accountId: string;
+  /** yyyy-MM-dd local calendar day the amount is counted against. */
+  date: string;
+  occurredAt: string;
+  amount: number;
+  direction: TransactionDirection;
+  counterparty: string;
+  method: string;
+  category: string;
+  note: string;
+  source: ImportSource;
+  sourceApp?: string;
+  fingerprint: string;
+  noteFragment: string;
+  confidence: number;
+}
+
+const TRANSACTION_COLUMNS =
+  "id, userId, accountId, date, occurredAt, amount, direction, counterparty, method, category, note, source, sourceApp, fingerprint, noteFragment, appliedToExpense, confidence, synced, createdAt, updatedAt";
+
+function rowToTransaction(row: any): Transaction {
+  return {
+    id: row.id,
+    userId: row.userId,
+    accountId: row.accountId,
+    date: row.date,
+    occurredAt: row.occurredAt,
+    amount: Number(row.amount),
+    direction: row.direction,
+    counterparty: row.counterparty || "",
+    method: row.method || "unknown",
+    category: row.category || "Other",
+    note: row.note || "",
+    source: row.source || "share_text",
+    sourceApp: row.sourceApp || undefined,
+    fingerprint: row.fingerprint,
+    noteFragment: row.noteFragment || "",
+    appliedToExpense: Number(row.appliedToExpense) || 0,
+    confidence: Number(row.confidence) || 0,
+    synced: Number(row.synced) || 0,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function generateTransactionId(userId: string, accountId: string): string {
+  return `${userId}_${accountId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** Join a fragment into the day note the same way SpendInput does (", "). */
+function joinNote(current: string, fragment: string): string {
+  return current ? `${current}, ${fragment}` : fragment;
+}
+
+/** Remove a previously joined fragment from the day note (first match only). */
+function removeNoteFragment(current: string, fragment: string): string {
+  if (!current || !fragment) return current;
+  const parts = current.split(", ");
+  const index = parts.findIndex(
+    (part) => part === fragment || part.trim() === fragment.trim()
+  );
+  if (index === -1) return current;
+  parts.splice(index, 1);
+  return parts.join(", ");
+}
+
+/**
+ * Persist a transaction and merge its amount into the day aggregate.
+ * Returns `{ duplicate: true }` (without touching anything) when a
+ * transaction with the same fingerprint already exists for the user.
+ */
+export async function saveLocalTransaction(
+  input: SaveTransactionInput
+): Promise<{ transaction: Transaction; duplicate: boolean }> {
+  return await withSafeDb(async (db) => {
+    // Duplicate guard — the fingerprint is unique per (user, merchant,
+    // amount, day, direction).
+    const existing = await db.getFirstAsync(
+      "SELECT * FROM transactions WHERE userId = ? AND fingerprint = ?",
+      [input.userId, input.fingerprint]
+    );
+    if (existing) {
+      return { transaction: rowToTransaction(existing), duplicate: true };
+    }
+
+    const now = new Date().toISOString();
+    const id = generateTransactionId(input.userId, input.accountId);
+
+    const transaction: Transaction = {
+      id,
+      userId: input.userId,
+      accountId: input.accountId,
+      date: input.date,
+      occurredAt: input.occurredAt,
+      amount: input.amount,
+      direction: input.direction,
+      counterparty: input.counterparty,
+      method: input.method,
+      category: input.category,
+      note: input.note,
+      source: input.source,
+      sourceApp: input.sourceApp,
+      fingerprint: input.fingerprint,
+      noteFragment: input.noteFragment,
+      appliedToExpense: 0,
+      confidence: input.confidence,
+      synced: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await db.runAsync(
+      `INSERT INTO transactions (${TRANSACTION_COLUMNS})
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?)`,
+      [
+        transaction.id,
+        transaction.userId,
+        transaction.accountId,
+        transaction.date,
+        transaction.occurredAt,
+        transaction.amount,
+        transaction.direction,
+        transaction.counterparty,
+        transaction.method,
+        transaction.category,
+        transaction.note,
+        transaction.source,
+        transaction.sourceApp ?? null,
+        transaction.fingerprint,
+        transaction.noteFragment,
+        transaction.confidence,
+        now,
+        now,
+      ]
+    );
+
+    await mergeTransactionIntoDay(db, transaction, "apply");
+    transaction.appliedToExpense = 1;
+
+    await db.runAsync(
+      "INSERT INTO sync_queue (action, payload, createdAt) VALUES (?, ?, ?)",
+      ["SAVE_TRANSACTION", JSON.stringify(transaction), now]
+    );
+
+    return { transaction, duplicate: false };
+  });
+}
+
+/** Undo a saved transaction: reverse the day merge and soft-delete upstream. */
+export async function deleteLocalTransaction(transaction: Transaction): Promise<void> {
+  return await withSafeDb(async (db) => {
+    const now = new Date().toISOString();
+
+    if (transaction.appliedToExpense) {
+      await mergeTransactionIntoDay(db, transaction, "revert");
+    }
+
+    await db.runAsync("DELETE FROM transactions WHERE id = ? AND userId = ?", [
+      transaction.id,
+      transaction.userId,
+    ]);
+
+    await db.runAsync(
+      "INSERT INTO sync_queue (action, payload, createdAt) VALUES (?, ?, ?)",
+      ["DELETE_TRANSACTION", JSON.stringify({ id: transaction.id, userId: transaction.userId }), now]
+    );
+  });
+}
+
+/**
+ * Add or subtract a transaction's contribution to the (userId, accountId,
+ * date) aggregate row and refresh its note. Reuses `saveLocalExpense` so
+ * the sync queue and saved/limit recomputation stay in one place.
+ */
+async function mergeTransactionIntoDay(
+  db: SQLite.SQLiteDatabase,
+  transaction: Transaction,
+  mode: "apply" | "revert"
+): Promise<void> {
+  const existing = await db.getFirstAsync<any>(
+    "SELECT * FROM expenses WHERE userId = ? AND accountId = ? AND date = ?",
+    [transaction.userId, transaction.accountId, transaction.date]
+  );
+
+  const curSpent = Number(existing?.spent) || 0;
+  const curNote = existing?.note || "";
+  const curLimit =
+    existing?.limitAmount !== undefined && existing?.limitAmount !== null
+      ? Number(existing.limitAmount)
+      : undefined;
+
+  const applying = mode === "apply" && transaction.direction === "spent";
+  const reducing = (mode === "apply" && transaction.direction === "received") || mode === "revert";
+
+  let newSpent: number;
+  if (applying) {
+    newSpent = curSpent + transaction.amount;
+  } else if (reducing) {
+    newSpent = Math.max(0, curSpent - transaction.amount);
+  } else {
+    // Revert of a received transaction credits the amount back to spending.
+    newSpent = curSpent + transaction.amount;
+  }
+
+  const newNote =
+    mode === "apply"
+      ? joinNote(curNote, transaction.noteFragment)
+      : removeNoteFragment(curNote, transaction.noteFragment);
+
+  await saveLocalExpense(
+    transaction.userId,
+    transaction.date,
+    newSpent,
+    newNote,
+    curLimit,
+    transaction.accountId
+  );
+}
+
+export async function getTransactionsForDate(
+  userId: string,
+  date: string,
+  accountId?: string
+): Promise<Transaction[]> {
+  return await withSafeDb(async (db) => {
+    const rows = accountId
+      ? await db.getAllAsync(
+          "SELECT * FROM transactions WHERE userId = ? AND accountId = ? AND date = ? ORDER BY occurredAt DESC",
+          [userId, accountId, date]
+        )
+      : await db.getAllAsync(
+          "SELECT * FROM transactions WHERE userId = ? AND date = ? ORDER BY occurredAt DESC",
+          [userId, date]
+        );
+    return rows.map(rowToTransaction);
+  });
+}
+
+/**
+ * Fetch ledger rows that could match a candidate payment: same direction,
+ * same amount (± epsilon), within ±24h of the candidate timestamp.
+ */
+export async function findPotentialDuplicateRows(
+  userId: string,
+  candidate: { direction: string; amount: number; occurredAt: string; fingerprint: string }
+): Promise<Transaction[]> {
+  return await withSafeDb(async (db) => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const time = Date.parse(candidate.occurredAt);
+    const from = new Date(time - DAY_MS).toISOString();
+    const to = new Date(time + DAY_MS).toISOString();
+
+    const rows = await db.getAllAsync(
+      `SELECT * FROM transactions
+       WHERE userId = ? AND direction = ? AND ABS(amount - ?) < 0.01
+         AND occurredAt BETWEEN ? AND ?`,
+      [userId, candidate.direction, candidate.amount, from, to]
+    );
+    return rows.map(rowToTransaction);
+  });
+}
+
+export async function markTransactionSynced(id: string) {
+  return await withSafeDb(async (db) => {
+    await db.runAsync("UPDATE transactions SET synced = 1 WHERE id = ?", [id]);
+  });
+}
+
+/**
+ * Apply a transaction pushed from the server (another device). It is stored
+ * with synced=1 and only merged into the day aggregate when no local row
+ * with the same fingerprint has already been applied — preventing a
+ * double-count of the daily total.
+ */
+export async function upsertTransactionFromServer(userId: string, txn: any): Promise<void> {
+  if (!txn?.id) return;
+  return await withSafeDb(async (db) => {
+    const accountId = txn.accountId || `${userId}_default`;
+    const now = new Date().toISOString();
+
+    const localById = await db.getFirstAsync<any>(
+      "SELECT * FROM transactions WHERE userId = ? AND id = ?",
+      [userId, txn.id]
+    );
+    const localByFingerprint = txn.fingerprint
+      ? await db.getFirstAsync<any>(
+          "SELECT * FROM transactions WHERE userId = ? AND fingerprint = ?",
+          [userId, txn.fingerprint]
+        )
+      : null;
+
+    if (localById || localByFingerprint) {
+      // Same payment already known locally (our own event echoed back, or a
+      // duplicate share) — nothing to merge.
+      const knownId = localById?.id ?? localByFingerprint.id;
+      await db.runAsync(
+        `UPDATE transactions SET synced = 1, updatedAt = ? WHERE id = ?`,
+        [txn.updatedAt || now, knownId]
+      );
+      return;
+    }
+
+    const transaction: Transaction = {
+      id: txn.id,
+      userId,
+      accountId,
+      date: txn.date,
+      occurredAt: txn.occurredAt || `${txn.date}T12:00:00.000Z`,
+      amount: Number(txn.amount) || 0,
+      direction: txn.direction || "spent",
+      counterparty: txn.counterparty || "",
+      method: txn.method || "unknown",
+      category: txn.category || "Other",
+      note: txn.note || "",
+      source: txn.source || "share_text",
+      sourceApp: txn.sourceApp || undefined,
+      fingerprint: txn.fingerprint || "",
+      noteFragment: txn.noteFragment || "",
+      appliedToExpense: 0,
+      confidence: Number(txn.confidence) || 0,
+      synced: 1,
+      createdAt: txn.createdAt || now,
+      updatedAt: txn.updatedAt || now,
+    };
+
+    await db.runAsync(
+      `INSERT INTO transactions (${TRANSACTION_COLUMNS})
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         amount = excluded.amount,
+         counterparty = excluded.counterparty,
+         category = excluded.category,
+         note = excluded.note,
+         synced = 1,
+         updatedAt = excluded.updatedAt`,
+      [
+        transaction.id,
+        transaction.userId,
+        transaction.accountId,
+        transaction.date,
+        transaction.occurredAt,
+        transaction.amount,
+        transaction.direction,
+        transaction.counterparty,
+        transaction.method,
+        transaction.category,
+        transaction.note,
+        transaction.source,
+        transaction.sourceApp ?? null,
+        transaction.fingerprint,
+        transaction.noteFragment,
+        transaction.confidence,
+        transaction.createdAt,
+        transaction.updatedAt,
+      ]
+    );
+
+    await mergeTransactionIntoDay(db, transaction, "apply");
+    await db.runAsync("UPDATE transactions SET appliedToExpense = 1 WHERE id = ?", [transaction.id]);
+  });
+}
+
+// ----------------------------------------------------
+// Merchant Learning Store
+// ----------------------------------------------------
+
+export interface MerchantLearning {
+  userId: string;
+  merchantKey: string;
+  displayName: string;
+  category: string;
+  noteTemplate: string;
+  uses: number;
+  lastUsedAt: string;
+  synced: number;
+  updatedAt: string;
+}
+
+function rowToLearning(row: any): MerchantLearning {
+  return {
+    userId: row.userId,
+    merchantKey: row.merchantKey,
+    displayName: row.displayName || "",
+    category: row.category || "Other",
+    noteTemplate: row.noteTemplate || "",
+    uses: Number(row.uses) || 1,
+    lastUsedAt: row.lastUsedAt,
+    synced: Number(row.synced) || 0,
+    updatedAt: row.updatedAt,
+  };
+}
+
+export async function getMerchantLearning(
+  userId: string,
+  merchantKey: string
+): Promise<MerchantLearning | null> {
+  return await withSafeDb(async (db) => {
+    const row = await db.getFirstAsync(
+      "SELECT * FROM merchant_learning WHERE userId = ? AND merchantKey = ?",
+      [userId, merchantKey]
+    );
+    return row ? rowToLearning(row) : null;
+  });
+}
+
+export async function getAllMerchantLearning(userId: string): Promise<MerchantLearning[]> {
+  return await withSafeDb(async (db) => {
+    const rows = await db.getAllAsync(
+      "SELECT * FROM merchant_learning WHERE userId = ? ORDER BY uses DESC",
+      [userId]
+    );
+    return rows.map(rowToLearning);
+  });
+}
+
+/**
+ * Record a confirmed save for a merchant. `recordUse` increments the usage
+ * counter (learning from repeated behaviour); a correction overwrites the
+ * stored category/template.
+ */
+export async function upsertMerchantLearning(
+  userId: string,
+  merchantKey: string,
+  data: { displayName: string; category: string; noteTemplate: string; recordUse: boolean }
+): Promise<MerchantLearning> {
+  return await withSafeDb(async (db) => {
+    const now = new Date().toISOString();
+
+    await db.runAsync(
+      `INSERT INTO merchant_learning (userId, merchantKey, displayName, category, noteTemplate, uses, lastUsedAt, synced, updatedAt)
+       VALUES (?, ?, ?, ?, ?, 1, ?, 0, ?)
+       ON CONFLICT(userId, merchantKey) DO UPDATE SET
+         displayName = excluded.displayName,
+         category = excluded.category,
+         noteTemplate = excluded.noteTemplate,
+         uses = CASE WHEN ? THEN merchant_learning.uses + 1 ELSE merchant_learning.uses END,
+         lastUsedAt = excluded.lastUsedAt,
+         synced = 0,
+         updatedAt = excluded.updatedAt`,
+      [
+        userId,
+        merchantKey,
+        data.displayName,
+        data.category,
+        data.noteTemplate,
+        now,
+        now,
+        data.recordUse ? 1 : 0,
+      ]
+    );
+
+    await db.runAsync(
+      "INSERT INTO sync_queue (action, payload, createdAt) VALUES (?, ?, ?)",
+      [
+        "SAVE_LEARNING",
+        JSON.stringify({
+          userId,
+          merchantKey,
+          displayName: data.displayName,
+          category: data.category,
+          noteTemplate: data.noteTemplate,
+        }),
+        now,
+      ]
+    );
+
+    const saved = await getMerchantLearning(userId, merchantKey);
+    return saved!;
+  });
+}
+
+export async function markLearningSynced(userId: string, merchantKey: string) {
+  return await withSafeDb(async (db) => {
+    await db.runAsync(
+      "UPDATE merchant_learning SET synced = 1 WHERE userId = ? AND merchantKey = ?",
+      [userId, merchantKey]
+    );
+  });
+}
+
+/** Apply merchant learning pushed from the server (another device). */
+export async function upsertLearningFromServer(userId: string, learning: any): Promise<void> {
+  if (!learning?.merchantKey) return;
+  return await withSafeDb(async (db) => {
+    const now = new Date().toISOString();
+    await db.runAsync(
+      `INSERT INTO merchant_learning (userId, merchantKey, displayName, category, noteTemplate, uses, lastUsedAt, synced, updatedAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+       ON CONFLICT(userId, merchantKey) DO UPDATE SET
+         displayName = excluded.displayName,
+         category = excluded.category,
+         noteTemplate = excluded.noteTemplate,
+         uses = excluded.uses,
+         lastUsedAt = excluded.lastUsedAt,
+         synced = 1,
+         updatedAt = excluded.updatedAt`,
+      [
+        userId,
+        learning.merchantKey,
+        learning.displayName || "",
+        learning.category || "Other",
+        learning.noteTemplate || "",
+        Number(learning.uses) || 1,
+        learning.lastUsedAt || now,
+        learning.updatedAt || now,
+      ]
+    );
   });
 }

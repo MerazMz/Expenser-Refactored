@@ -39,6 +39,7 @@ import { useNavigation, useFocusEffect } from "@react-navigation/native";
 import { useTabNavigation } from "../context/TabNavigationContext";
 import { useAccount } from "../context/AccountContext";
 import { syncDailyReminderStatus, addExpenseNotificationListener } from "../services/notificationService";
+import { onImportEvent } from "../transactions/importEvents";
 import {
   X,
   Calculator,
@@ -165,9 +166,17 @@ export const HomeScreen: React.FC = () => {
       setIsAddExpenseModalOpen(true);
     });
 
+    // Reload totals when the import pipeline merges a transaction into today.
+    const unsubscribeImport = onImportEvent((event) => {
+      if (event.type === "auto_saved" || event.type === "transaction_removed") {
+        loadDashboardData();
+      }
+    });
+
     return () => {
       unsubscribeSync();
       unsubscribeNotification();
+      unsubscribeImport();
     };
   }, [user?.uid, user?.displayName, user?.email, loadDashboardData, goToTab]);
 

@@ -43,7 +43,14 @@
           "defaultChannel": "daily-reminder"
         }
       ],
-      "expo-web-browser"
+      "expo-web-browser",
+      [
+        "expo-share-intent",
+        {
+          "disableIOS": true,
+          "androidIntentFilters": ["text/*", "image/*"]
+        }
+      ]
     ],
     "extra": {
       "eas": {

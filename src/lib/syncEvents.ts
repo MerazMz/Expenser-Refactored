@@ -2,7 +2,7 @@ import prisma from "./db";
 
 export async function logSyncEvent(
   userId: string,
-  entityType: "expense" | "account" | "settings",
+  entityType: "expense" | "account" | "settings" | "transaction" | "learning",
   entityId: string,
   operation: "create" | "update" | "upsert" | "delete" | "delete_month",
   data: any

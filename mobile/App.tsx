@@ -25,6 +25,9 @@ import { initializeAutoSync } from "./src/services/syncManager";
 import { getDatabase } from "./src/db/sqlite";
 import { initNotificationService, triggerExpenseModalOpen } from "./src/services/notificationService";
 import { initShakeService } from "./src/services/shakeService";
+import { ShareIntentBridge } from "./src/transactions/ShareIntentBridge";
+import { ImportCoordinator } from "./src/transactions/ImportCoordinator";
+import { ImportOverlay } from "./src/components/ImportOverlay";
 
 function MainApp() {
   const { isDark } = useAppTheme();
@@ -44,6 +47,10 @@ function MainApp() {
     <>
       <StatusBar style={isDark ? "light" : "dark"} />
       <RootNavigator />
+      {/* Smart Import: OS share listener + result surfaces (any tab) */}
+      <ShareIntentBridge />
+      <ImportCoordinator />
+      <ImportOverlay />
     </>
   );
 }

@@ -30,8 +30,15 @@ import {
   Bell,
   Clock,
   Smartphone,
+  Share2,
 } from "lucide-react-native";
 import { isShakeToAddEnabled, setShakeToAddEnabled } from "../services/shakeService";
+import {
+  isSmartImportEnabled,
+  setSmartImportEnabled,
+  isAutoSaveEnabled,
+  setAutoSaveEnabled,
+} from "../transactions/importSettings";
 import * as XLSX from "xlsx";
 import * as FileSystem from "expo-file-system/legacy";
 import * as Sharing from "expo-sharing";
@@ -100,6 +107,8 @@ export const SettingsScreen: React.FC = () => {
   const [isSyncing, setIsSyncing] = useState(false);
   const [dailyReminder, setDailyReminder] = useState(true);
   const [shakeEnabled, setShakeEnabled] = useState(true);
+  const [smartImportEnabled, setSmartImportEnabledState] = useState(true);
+  const [autoSaveEnabled, setAutoSaveEnabledState] = useState(true);
   const [reminderTime, setReminderTimeState] = useState<{ hour: number; minute: number }>({
     hour: 22,
     minute: 0,
@@ -133,12 +142,14 @@ export const SettingsScreen: React.FC = () => {
   const loadSettings = useCallback(async () => {
     if (!user) return;
     try {
-      const [data, months, reminderVal, timeVal, shakeVal] = await Promise.all([
+      const [data, months, reminderVal, timeVal, shakeVal, smartImportVal, autoSaveVal] = await Promise.all([
         getLocalSettings(user.uid),
         getUserAvailableMonthsFromLocal(user.uid, activeAccount?.id),
         isDailyReminderEnabled(),
         getReminderTime(),
         isShakeToAddEnabled(),
+        isSmartImportEnabled(),
+        isAutoSaveEnabled(),
       ]);
 
       if (activeAccount) {
@@ -154,6 +165,8 @@ export const SettingsScreen: React.FC = () => {
       setDailyReminder(reminderVal);
       setReminderTimeState(timeVal);
       setShakeEnabled(shakeVal);
+      setSmartImportEnabledState(smartImportVal);
+      setAutoSaveEnabledState(autoSaveVal);
 
       const h = timeVal.hour % 12 === 0 ? 12 : timeVal.hour % 12;
       setSelectedHour(h);
@@ -177,6 +190,16 @@ export const SettingsScreen: React.FC = () => {
   const handleToggleShake = async (value: boolean) => {
     setShakeEnabled(value);
     await setShakeToAddEnabled(value);
+  };
+
+  const handleToggleSmartImport = async (value: boolean) => {
+    setSmartImportEnabledState(value);
+    await setSmartImportEnabled(value);
+  };
+
+  const handleToggleAutoSave = async (value: boolean) => {
+    setAutoSaveEnabledState(value);
+    await setAutoSaveEnabled(value);
   };
 
   const handleOpenTimePicker = () => {
@@ -638,6 +661,74 @@ export const SettingsScreen: React.FC = () => {
               <Text style={[styles.settingLabel, { color: colors.text }]}>Currency</Text>
             </View>
             <Text style={[styles.settingSubVal, { color: colors.textMuted }]}>INR (₹)</Text>
+          </View>
+        </View>
+      </View>
+
+      {/* Smart Import Section */}
+      <View style={styles.section}>
+        <Text style={[styles.sectionTitle, { color: colors.text }]}>Smart Import</Text>
+        <View
+          style={[
+            styles.sectionCard,
+            { backgroundColor: colors.card, borderColor: colors.cardBorder },
+          ]}
+        >
+          {/* Share-to-Import Switch */}
+          <View style={styles.settingRow}>
+            <View style={styles.rowIconLabel}>
+              <Share2 size={16} color="#10b981" style={{ marginRight: 10 }} />
+              <View>
+                <Text style={[styles.settingLabel, { color: colors.text }]}>
+                  Share to Expensor
+                </Text>
+                <Text style={[styles.settingSub, { color: colors.textMuted }]}>
+                  Import payments shared from other apps
+                </Text>
+              </View>
+            </View>
+            <Switch
+              value={smartImportEnabled}
+              onValueChange={handleToggleSmartImport}
+              trackColor={{ false: "#e4dfd3", true: "#10b981" }}
+              thumbColor="#ffffff"
+            />
+          </View>
+
+          {smartImportEnabled && (
+            <>
+              <View style={[styles.divider, { backgroundColor: colors.cardBorder }]} />
+
+              {/* Auto-save Switch */}
+              <View style={styles.settingRow}>
+                <View style={styles.rowIconLabel}>
+                  <CheckCircle2 size={16} color={colors.textMuted} style={{ marginRight: 10 }} />
+                  <View>
+                    <Text style={[styles.settingLabel, { color: colors.text }]}>
+                      Auto-save Confident Imports
+                    </Text>
+                    <Text style={[styles.settingSub, { color: colors.textMuted }]}>
+                      Skip review when detection is reliable
+                    </Text>
+                  </View>
+                </View>
+                <Switch
+                  value={autoSaveEnabled}
+                  onValueChange={handleToggleAutoSave}
+                  trackColor={{ false: "#e4dfd3", true: "#10b981" }}
+                  thumbColor="#ffffff"
+                />
+              </View>
+            </>
+          )}
+
+          <View style={[styles.divider, { backgroundColor: colors.cardBorder }]} />
+
+          <View style={styles.settingRow}>
+            <Text style={[styles.settingSub, { color: colors.textMuted, flex: 1 }]}>
+              Everything is processed on your device — shared screenshots never leave your phone.
+              Sharing the app after a payment learns your categories over time.
+            </Text>
           </View>
         </View>
       </View>

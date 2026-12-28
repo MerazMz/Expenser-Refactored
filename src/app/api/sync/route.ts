@@ -402,6 +402,152 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: true }, { headers: corsHeaders });
     }
 
+    if (action === "SAVE_TRANSACTION") {
+      const {
+        id, userId, accountId, date, occurredAt, amount, direction, counterparty,
+        method, category, note, source, sourceApp, fingerprint, noteFragment, confidence,
+      } = payload;
+
+      if (!userId || !date || amount === undefined) {
+        return NextResponse.json(
+          { error: "Missing userId, date or amount" },
+          { status: 400, headers: corsHeaders }
+        );
+      }
+
+      // Resolve the account the same way SAVE_EXPENSE does.
+      let validAccountId = accountId;
+      if (validAccountId) {
+        const existingAcc = await prisma.account.findUnique({ where: { id: validAccountId } });
+        if (!existingAcc || existingAcc.userId !== userId) {
+          validAccountId = undefined;
+        }
+      }
+      if (!validAccountId) {
+        let defAcc = await prisma.account.findFirst({ where: { userId, isDefault: true, deletedAt: null } });
+        if (!defAcc) {
+          defAcc = await prisma.account.findFirst({ where: { userId, deletedAt: null } });
+        }
+        if (!defAcc) {
+          defAcc = await prisma.account.create({
+            data: {
+              id: `${userId}_default`,
+              userId,
+              name: "Daily Savings",
+              type: "budget",
+              initialBalance: 15000,
+              monthlyBudget: 15000,
+              dailyBudget: 500,
+              currency: "INR",
+              color: "#10b981",
+              icon: "wallet",
+              isDefault: true,
+            },
+          });
+        }
+        validAccountId = defAcc.id;
+      }
+
+      const direction_ = direction === "received" ? "received" : "spent";
+      const amountNum = Number(amount) || 0;
+      // The (userId, fingerprint) unique constraint is a server-side dedupe
+      // backstop — never persist an empty fingerprint or it would collide.
+      const effectiveFingerprint =
+        fingerprint ||
+        `${counterparty || "unknown"}|${Math.round(amountNum * 100)}|${date}|${direction_}`;
+
+      const txData = {
+        userId,
+        accountId: validAccountId,
+        date,
+        occurredAt: occurredAt || `${date}T12:00:00.000Z`,
+        amount: amountNum,
+        direction: direction_,
+        counterparty: counterparty || "",
+        method: method || "unknown",
+        category: category || "Other",
+        note: note || "",
+        source: source || "share_text",
+        sourceApp: sourceApp || null,
+        fingerprint: effectiveFingerprint,
+        noteFragment: noteFragment || "",
+        confidence: Number(confidence) || 0,
+      };
+
+      // Upsert by client id; the (userId, fingerprint) unique constraint is a
+      // server-side backstop against duplicate imports from any device.
+      const transaction = id
+        ? await prisma.transaction.upsert({
+            where: { id },
+            update: { ...txData, deletedAt: null },
+            create: { id, ...txData },
+          })
+        : await prisma.transaction.create({
+            data: { id: `txn_${userId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, ...txData },
+          });
+
+      await logSyncEvent(userId, "transaction", transaction.id, "upsert", transaction);
+
+      return NextResponse.json({ success: true, transaction }, { headers: corsHeaders });
+    }
+
+    if (action === "DELETE_TRANSACTION") {
+      const { id, userId } = payload;
+      if (!id || !userId) {
+        return NextResponse.json(
+          { error: "Missing id or userId" },
+          { status: 400, headers: corsHeaders }
+        );
+      }
+
+      await prisma.transaction.updateMany({
+        where: { id, userId },
+        data: { deletedAt: new Date() },
+      });
+
+      await logSyncEvent(userId, "transaction", id, "delete", { id, userId });
+
+      return NextResponse.json({ success: true }, { headers: corsHeaders });
+    }
+
+    if (action === "SAVE_LEARNING") {
+      const { userId, merchantKey, displayName, category, noteTemplate } = payload;
+      if (!userId || !merchantKey) {
+        return NextResponse.json(
+          { error: "Missing userId or merchantKey" },
+          { status: 400, headers: corsHeaders }
+        );
+      }
+
+      const existing = await prisma.merchantLearning.findUnique({
+        where: { userId_merchantKey: { userId, merchantKey } },
+      });
+
+      const learning = await prisma.merchantLearning.upsert({
+        where: { userId_merchantKey: { userId, merchantKey } },
+        update: {
+          displayName: displayName ?? existing?.displayName ?? "",
+          category: category ?? existing?.category ?? "Other",
+          noteTemplate: noteTemplate ?? existing?.noteTemplate ?? "",
+          uses: existing ? existing.uses + 1 : 1,
+          lastUsedAt: new Date(),
+        },
+        create: {
+          userId,
+          merchantKey,
+          displayName: displayName || "",
+          category: category || "Other",
+          noteTemplate: noteTemplate || "",
+          uses: 1,
+          lastUsedAt: new Date(),
+        },
+      });
+
+      await logSyncEvent(userId, "learning", learning.id, "upsert", learning);
+
+      return NextResponse.json({ success: true, learning }, { headers: corsHeaders });
+    }
+
     return NextResponse.json(
       { error: `Unknown action: ${action}` },
       { status: 400, headers: corsHeaders }

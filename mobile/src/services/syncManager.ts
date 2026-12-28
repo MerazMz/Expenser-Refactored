@@ -6,6 +6,8 @@ import {
   markExpenseSynced,
   markSettingsSynced,
   markAccountSynced,
+  markTransactionSynced,
+  markLearningSynced,
   bulkUpsertExpensesFromServer,
   bulkUpsertAccountsFromServer,
   upsertSettingsFromServer,
@@ -134,7 +136,13 @@ export async function processOfflineSyncQueue() {
             if (payload.id) {
               await markAccountSynced(payload.id);
             }
+          } else if (item.action === "SAVE_TRANSACTION") {
+            await markTransactionSynced(payload.id);
+          } else if (item.action === "SAVE_LEARNING") {
+            await markLearningSynced(payload.userId, payload.merchantKey);
           }
+          // DELETE_TRANSACTION needs no local state update: the ledger row is
+          // already gone and the server applies a soft delete.
           await removeSyncQueueItem(item.id);
         } else {
           // Pause queue processing if server fails or is unreachable

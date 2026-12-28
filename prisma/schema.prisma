@@ -25,6 +25,8 @@ model User {
   settings        Settings?
   accounts        Account[]
   expenses        Expense[]
+  transactions    Transaction[]
+  merchantLearning MerchantLearning[]
   syncEvents      SyncEvent[]
 
   @@map("users")
@@ -46,6 +48,7 @@ model Account {
   version        Int       @default(1)
   deletedAt      DateTime?
   expenses       Expense[]
+  transactions   Transaction[]
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
@@ -92,12 +95,66 @@ model Expense {
   @@map("expenses")
 }
 
+// Individual imported/logged payments. The daily `Expense` aggregate remains
+// the source of truth for budgets; this ledger powers duplicate detection,
+// per-merchant learning and future per-transaction insights.
+model Transaction {
+  id            String    @id
+  userId        String
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accountId     String
+  account       Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  date          String    // Format: YYYY-MM-DD (local day the amount counts against)
+  occurredAt    String    // ISO timestamp when known, else `date` at noon
+  amount        Float
+  direction     String    @default("spent") // "spent" | "received"
+  counterparty  String    @default("")
+  method        String    @default("unknown") // upi | card | netbanking | wallet | cash | unknown
+  category      String    @default("Other")
+  note          String    @default("")
+  source        String    @default("share_text") // share_text | screenshot | manual
+  sourceApp     String?
+  fingerprint   String    @default("")
+  noteFragment  String    @default("")
+  confidence    Float     @default(0)
+  version       Int       @default(1)
+  deletedAt     DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@unique([userId, fingerprint])
+  @@index([userId, accountId, date])
+  @@index([userId])
+  @@map("transactions")
+}
+
+// Per-merchant preferences learned from the user's own confirmed saves and
+// corrections. Strictly scoped by userId so preferences never cross accounts.
+model MerchantLearning {
+  id           String   @id @default(cuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  merchantKey  String
+  displayName  String   @default("")
+  category     String   @default("Other")
+  noteTemplate String   @default("")
+  uses         Int      @default(1)
+  lastUsedAt   DateTime?
+  version      Int      @default(1)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([userId, merchantKey])
+  @@index([userId])
+  @@map("merchant_learning")
+}
+
 model SyncEvent {
   id         String   @id @default(cuid())
   userId     String
   user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   version    Int      @default(autoincrement())
-  entityType String   // "expense" | "account" | "settings"
+  entityType String   // "expense" | "account" | "settings" | "transaction" | "learning"
   entityId   String
   operation  String   // "create" | "update" | "delete"
   data       Json
