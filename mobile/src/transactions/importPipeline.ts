@@ -132,10 +132,19 @@ export async function processSharedContent(
   try {
     let text = content.text?.trim() ?? "";
 
-    if (!text && content.files && content.files.length > 0) {
+    if (content.files && content.files.length > 0) {
+      // Payment apps typically share images. OCR whenever an image is present,
+      // and prefer it over weak shared text (links, marketing copy) since the
+      // screenshot is the source of truth for the payment.
       const ocr = await extractTextFromImage(content.files[0]);
-      text = ocr.text;
-      annotateLastShare({ ocrDebug: ocr.debug, ocrText: text.slice(0, 1500) });
+      const ocrUsable = ocr.text.length > 0;
+      const textUsable =
+        text.length > 0 && parseTransactionText(text).confidence >= MIN_PARSE_CONFIDENCE;
+
+      if (ocrUsable && (!textUsable || content.source === "screenshot")) {
+        text = ocr.text;
+      }
+      annotateLastShare({ ocrDebug: ocr.debug, ocrText: ocr.text.slice(0, 1500) });
       await cleanupOcrFiles(content.files);
     }
 

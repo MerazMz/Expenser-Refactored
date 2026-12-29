@@ -129,6 +129,84 @@ describe("parseTransactionText — confidence and edge cases", () => {
   });
 });
 
+describe("parseTransactionText — OCR artifacts", () => {
+  test("₹ misread as leading 7 (₹250.00 → 7250.00) recovers the real amount", () => {
+    const text = ["Paid to CCD Cyberspace", "7250.00", "UPI Transaction ID: 4235"].join("\n");
+    const parsed = parseTransactionText(text, { now: NOW });
+
+    expect(parsed.amount).toBe(250);
+    expect(parsed.direction).toBe("spent");
+    // Ambiguous best-guess must land in review, not auto-save.
+    expect(parsed.confidence).toBeLessThan(0.75);
+    expect(parsed.confidence).toBeGreaterThanOrEqual(0.45);
+  });
+
+  test("₹ misread inside grouped amount (₹1,250.00 → 71,250.00)", () => {
+    const parsed = parseTransactionText("Paid to Big Bazaar\n71,250.00", { now: NOW });
+    expect(parsed.amount).toBe(1250);
+    expect(parsed.confidence).toBeLessThan(0.75);
+  });
+
+  test("genuine comma-grouped 7-prefixed amount is kept (₹7,250.00)", () => {
+    const parsed = parseTransactionText("Paid to Croma\n7,250.00", { now: NOW });
+    expect(parsed.amount).toBe(7250);
+  });
+
+  test("₹ misread as ? symbol", () => {
+    const parsed = parseTransactionText("?250.00 paid to Starbucks", { now: NOW });
+    expect(parsed.amount).toBe(250);
+    expect(parsed.direction).toBe("spent");
+  });
+
+  test("bare amount next to direction keyword", () => {
+    const parsed = parseTransactionText("Paid 250.00 to Myntra", { now: NOW });
+    expect(parsed.amount).toBe(250);
+    expect(parsed.direction).toBe("spent");
+  });
+
+  test("screenshot label-line layout: value on the next OCR line", () => {
+    const text = [
+      "Payment successful",
+      "₹250.00",
+      "Paid To",
+      "CCD Cyberspace",
+      "UPI: 423512345678",
+    ].join("\n");
+    const parsed = parseTransactionText(text, { now: NOW });
+
+    expect(parsed.amount).toBe(250);
+    expect(parsed.counterparty).toBe("CCD Cyberspace");
+    expect(parsed.direction).toBe("spent");
+  });
+
+  test("GPay screenshot layout with received direction", () => {
+    const text = ["₹500.00", "Received", "From", "Rahul Sharma", "Today, 8:45 PM"].join("\n");
+    const parsed = parseTransactionText(text, { now: NOW });
+
+    expect(parsed.amount).toBe(500);
+    expect(parsed.direction).toBe("received");
+    expect(parsed.counterparty).toBe("Rahul Sharma");
+  });
+
+  test("reference ids are never amounts", () => {
+    const parsed = parseTransactionText(
+      "Payment successful\nUPI Transaction ID: 423512345678\nPaid to CCD",
+      { now: NOW }
+    );
+    expect(parsed.amount).toBeUndefined();
+  });
+
+  test("times are never amounts", () => {
+    const parsed = parseTransactionText("Received from Mom at 10:30 AM", { now: NOW });
+    expect(parsed.amount).toBeUndefined();
+  });
+
+  test("no-spend screenshots produce no amount", () => {
+    const parsed = parseTransactionText("₹0.00\nSpent today", { now: NOW });
+    expect(parsed.amount).toBeUndefined();
+  });
+});
+
 describe("normalizeMerchantKey", () => {
   test("strips legal suffixes, punctuation and casing", () => {
     expect(normalizeMerchantKey("Blue Tokai Coffee Roasters Pvt. Ltd.")).toBe(

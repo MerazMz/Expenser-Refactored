@@ -59,6 +59,22 @@ const CURRENCY_AMOUNT = /(?:₹|rs\.?|inr)\s*[-–—]?\s*(\d[\d,]*(?:\.\d{1,2})
 const LABELED_AMOUNT =
   /\b(?:amount|amt|total|paid|sent|received|credited|debited|value)\b[:\s]*[-–—]?(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)\b/gi;
 
+/**
+ * OCR misreads of the rupee symbol that keep the glyph shape: "₹250" →
+ * "?250", "€250", "£250".
+ */
+const MISREAD_SYMBOL_AMOUNT = /[?€£]\s*(\d[\d,]*(?:\.\d{1,2})?)/g;
+
+/** A line that contains only a number (the amount is rendered alone). */
+const STANDALONE_AMOUNT_LINE = /^\s*[7₹?€£]?\s*\d[\d,]*(?:\.\d{1,2})?\s*$/;
+
+/** Lines whose numbers are amounts (label or keyword present). */
+const AMOUNT_CONTEXT_WORDS =
+  /\b(?:paid|sent|received|credited|debited|spent|amount|amt|total|value)\b/i;
+
+/** Clock times must never be read as amounts ("10:30 AM"). */
+const TIME_PATTERN = /\b\d{1,2}[:.]\d{2}\s*(?:[ap]\.?m\.?)?/i;
+
 const MONTHS: Record<string, number> = {
   jan: 0, january: 0,
   feb: 1, february: 1,
@@ -157,9 +173,16 @@ export function parseTransactionText(raw: string, options: ParseOptions = {}): P
   };
 
   let confidence = blendConfidence(fieldConfidence);
+
   if (PAYMENT_ANCHORS.some((re) => re.test(text))) {
     // Strong contextual anchors lift borderline parses above the review line.
     confidence = Math.min(1, confidence + 0.1);
+  }
+
+  // A recovered amount (₹ misread as 7, bare keyword-adjacent number) must
+  // never reach the auto-save threshold on the strength of other fields.
+  if (amount && amount.confidence < 0.65) {
+    confidence = Math.min(confidence, 0.7);
   }
 
   const counterpartyDisplay = counterparty?.value ?? "";
@@ -209,22 +232,23 @@ function blendConfidence(fc: FieldConfidence): number {
 function extractAmount(text: string): AmountCandidate | null {
   const candidates: AmountCandidate[] = [];
 
-  collectCandidates(text, CURRENCY_AMOUNT, 3, candidates, true);
-  collectCandidates(text, LABELED_AMOUNT, 2, candidates, false);
+  collectCandidates(text, CURRENCY_AMOUNT, 3, 0.9, candidates, true);
+  collectCandidates(text, LABELED_AMOUNT, 2, 0.75, candidates, false);
+  collectCandidates(text, MISREAD_SYMBOL_AMOUNT, 2, 0.7, candidates, true);
+  collectBareCandidates(text, candidates);
 
   const best = candidates
     .filter((c) => isPlausibleAmount(c.value, c.currencyQualified))
     .sort((a, b) => b.score - a.score || b.index - a.index)[0];
 
-  return best
-    ? { ...best, value: round2(best.value), confidence: best.currencyQualified ? 0.9 : 0.75 }
-    : null;
+  return best ? { ...best, value: round2(best.value) } : null;
 }
 
 function collectCandidates(
   text: string,
   regex: RegExp,
   baseScore: number,
+  confidence: number,
   out: AmountCandidate[],
   currencyQualified: boolean
 ): void {
@@ -237,11 +261,78 @@ function collectCandidates(
       value,
       index: match.index,
       score: baseScore,
-      confidence: 0,
+      confidence,
       currencyQualified,
     });
     // Guard against pathological zero-length loops.
     if (match.index === regex.lastIndex) regex.lastIndex++;
+  }
+}
+
+/**
+ * Fallback for OCR output where the currency symbol was lost or misread.
+ * Two layouts are handled:
+ *  - the number sits next to a direction keyword ("Paid 250.00 to X")
+ *  - the number is the whole line (screenshots render the amount alone)
+ *
+ * ₹ is frequently misread as a leading "7" ("₹250.00" → "7250.00"), so
+ * comma-less numbers of 4+ leading digits get BOTH readings — the stripped
+ * one preferred with deliberately low confidence so ambiguous cases land in
+ * the review sheet instead of an auto-save with the wrong amount.
+ */
+function collectBareCandidates(text: string, out: AmountCandidate[]): void {
+  const lines = text.split("\n");
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || TIME_PATTERN.test(trimmed)) continue;
+
+    const standalone = STANDALONE_AMOUNT_LINE.test(trimmed);
+    if (!standalone && !AMOUNT_CONTEXT_WORDS.test(trimmed)) continue;
+
+    const numberPattern = /\b(\d[\d,]*(?:\.\d{1,2})?)\b/g;
+    let m: RegExpExecArray | null;
+    while ((m = numberPattern.exec(trimmed)) !== null) {
+      const raw = m[1];
+      const value = parseNumberToken(raw);
+      if (value === null) continue;
+
+      const intPart = raw.split(".")[0];
+      const hasComma = raw.includes(",");
+      const hasDecimals = /\.\d{1,2}$/.test(raw);
+      // Reference ids (UPI/txn/order numbers) are long bare integers.
+      if (!hasDecimals && !hasComma && intPart.length > 5) continue;
+      if (value > 100_000) continue;
+
+      // "₹" is frequently OCR'd as a leading "7". Only strip when the
+      // remainder looks like a real amount — leading zeros ("₹050") never
+      // occur in real currency amounts, so "7050.00" stays ₹7,050.
+      const remainder = raw.slice(1);
+      const strippedCandidate =
+        intPart.startsWith("7") && intPart.length >= 4 && !remainder.startsWith("0")
+          ? parseNumberToken(remainder)
+          : null;
+
+      if (strippedCandidate !== null && strippedCandidate > 0) {
+        if (value > 50_000) {
+          // "71,250.00" is far more likely a misread "₹1,250.00" than a
+          // genuine ₹71,250 daily payment — prefer the stripped reading.
+          out.push({ value: strippedCandidate, index: m.index, score: 1.2, confidence: 0.5, currencyQualified: false });
+          out.push({ value, index: m.index, score: 0.7, confidence: 0.35, currencyQualified: false });
+        } else if (!hasComma) {
+          // "7250.00" → most likely "₹250.00" with the symbol misread as 7.
+          out.push({ value: strippedCandidate, index: m.index, score: 1.2, confidence: 0.55, currencyQualified: false });
+          out.push({ value, index: m.index, score: 0.8, confidence: 0.4, currencyQualified: false });
+        } else {
+          // "7,250.00" — proper grouping suggests genuine digits.
+          out.push({ value, index: m.index, score: 1.1, confidence: 0.6, currencyQualified: false });
+          out.push({ value: strippedCandidate, index: m.index, score: 0.9, confidence: 0.45, currencyQualified: false });
+        }
+      } else if (standalone) {
+        out.push({ value, index: m.index, score: 1, confidence: 0.65, currencyQualified: false });
+      } else {
+        out.push({ value, index: m.index, score: 1, confidence: 0.6, currencyQualified: false });
+      }
+    }
   }
 }
 
@@ -341,14 +432,26 @@ function extractCounterparty(text: string): CounterpartyCandidate | null {
     if (cleaned) return { value: cleaned, confidence: 0.85 };
   }
 
-  // 3. UPI handles: "rahul.sharma@okhdfcbank" → "Rahul Sharma"
+  // 3. Screenshot layout: a label line ("Paid To" / "To" / "From") whose
+  //    value sits on the next OCR line.
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^\s*(?:paid\s+to|sent\s+to|received\s+from|to|from)\s*$/i.test(lines[i])) continue;
+    const next = lines.slice(i + 1).find((l) => l.trim());
+    if (!next) continue;
+    const cleaned = cleanCounterparty(next);
+    if (cleaned) {
+      return { value: cleaned, confidence: /from/i.test(lines[i]) ? 0.7 : 0.65 };
+    }
+  }
+
+  // 4. UPI handles: "rahul.sharma@okhdfcbank" → "Rahul Sharma"
   const vpa = text.match(/([\w.\-]{2,})@([a-z]{2,})/i);
   if (vpa) {
     const name = titleCase(vpa[1].replace(/[._\-]+/g, " "));
     if (name) return { value: name, confidence: 0.7 };
   }
 
-  // 4. Card-present style: "at STARBUCKS" / "at Amazon Pay"
+  // 5. Card-present style: "at STARBUCKS" / "at Amazon Pay"
   const at = matchFirst(lines, /\bat\s+([A-Za-z0-9&'.\-][A-Za-z0-9&'.\- ]{1,50})/);
   if (at) {
     const cleaned = cleanCounterparty(at[1]);
