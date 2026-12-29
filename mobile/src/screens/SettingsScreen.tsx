@@ -31,6 +31,7 @@ import {
   Clock,
   Smartphone,
   Share2,
+  Search,
 } from "lucide-react-native";
 import { isShakeToAddEnabled, setShakeToAddEnabled } from "../services/shakeService";
 import {
@@ -39,6 +40,7 @@ import {
   isAutoSaveEnabled,
   setAutoSaveEnabled,
 } from "../transactions/importSettings";
+import { getLastSharedContent } from "../transactions/shareIntakeService";
 import * as XLSX from "xlsx";
 import * as FileSystem from "expo-file-system/legacy";
 import * as Sharing from "expo-sharing";
@@ -721,6 +723,45 @@ export const SettingsScreen: React.FC = () => {
               </View>
             </>
           )}
+
+          <View style={[styles.divider, { backgroundColor: colors.cardBorder }]} />
+
+          {/* Debug: inspect the last share payload */}
+          <TouchableOpacity
+            onPress={async () => {
+              const last = await getLastSharedContent();
+              if (!last) {
+                Alert.alert("No share received yet", "Share a payment to Expensor from another app first.");
+                return;
+              }
+              const text = last.text?.trim();
+              const lastAny = last as any;
+              const ocrInfo = lastAny.ocrDebug
+                ? `\nOCR: ${lastAny.ocrDebug}${
+                    lastAny.ocrText ? `\nExtracted text: ${String(lastAny.ocrText).slice(0, 400)}` : ""
+                  }`
+                : "";
+              Alert.alert(
+                "Last shared content",
+                `Source: ${last.source}${last.sourceApp ? ` (${last.sourceApp})` : ""}\n\n${
+                  text || "(No text received — see OCR line below for image shares)"
+                }${ocrInfo}`
+              );
+            }}
+            activeOpacity={0.7}
+            style={styles.settingRow}
+          >
+            <View style={styles.rowIconLabel}>
+              <Search size={16} color={colors.textMuted} style={{ marginRight: 10 }} />
+              <View>
+                <Text style={[styles.settingLabel, { color: colors.text }]}>View Last Share</Text>
+                <Text style={[styles.settingSub, { color: colors.textMuted }]}>
+                  Debug: show what the app received
+                </Text>
+              </View>
+            </View>
+            <ChevronRight size={16} color={colors.textMuted} />
+          </TouchableOpacity>
 
           <View style={[styles.divider, { backgroundColor: colors.cardBorder }]} />
 

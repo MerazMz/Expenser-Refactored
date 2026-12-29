@@ -15,6 +15,8 @@ import { Platform } from "react-native";
 import type { SharedContent } from "./types";
 
 const PENDING_SHARE_KEY = "@expenser_pending_share";
+/** Debug aid: keeps the last received share so the UI can surface it. */
+const LAST_SHARE_KEY = "@expenser_last_share_debug";
 
 type ShareListener = (content: SharedContent) => void;
 
@@ -79,6 +81,12 @@ export async function handleRawShareIntent(payload: {
 
   if (!content) return false;
 
+  // Always record what arrived so misparses can be diagnosed from the app.
+  AsyncStorage.setItem(
+    LAST_SHARE_KEY,
+    JSON.stringify({ ...content, text: content.text?.slice(0, 2000) })
+  ).catch(() => {});
+
   const hasConsumer = listeners.size > 0;
   if (hasConsumer) {
     deliver(content);
@@ -95,8 +103,7 @@ export async function handleRawShareIntent(payload: {
 }
 
 /** Restore a share that was persisted before any consumer attached. */
-export async function restorePendingShare(): Promise<SharedContent | null> {
-  if (pendingContent) {
+export async function restorePendingShare(): Promise<SharedContent | null> {  if (pendingContent) {
     const content = pendingContent;
     pendingContent = null;
     await AsyncStorage.removeItem(PENDING_SHARE_KEY).catch(() => {});
@@ -110,5 +117,30 @@ export async function restorePendingShare(): Promise<SharedContent | null> {
   } catch (e) {
     console.log("Failed to restore pending share:", e);
     return null;
+  }
+}
+
+/** Debug: the most recent share payload the app received (may be null). */
+export async function getLastSharedContent(): Promise<SharedContent | null> {
+  try {
+    const raw = await AsyncStorage.getItem(LAST_SHARE_KEY);
+    return raw ? (JSON.parse(raw) as SharedContent) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Debug: attach extra diagnostic detail to the stored last-share record. */
+export async function annotateLastShare(extra: Record<string, unknown>): Promise<void> {
+  try {
+    const current = await getLastSharedContent();
+    if (current) {
+      await AsyncStorage.setItem(
+        LAST_SHARE_KEY,
+        JSON.stringify({ ...current, ...extra })
+      );
+    }
+  } catch {
+    // Debug aid only.
   }
 }

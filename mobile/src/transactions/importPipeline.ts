@@ -10,11 +10,10 @@
  * from auth/account providers.
  */
 
-import * as FileSystem from "expo-file-system/legacy";
 import { parseTransactionText, normalizeMerchantKey } from "./textParser";
 import { suggestCategory, composeNoteFragment } from "./categoryModel";
 import { fingerprintOf, findDuplicate } from "./dedupe";
-import { extractTextFromImage } from "./ocr";
+import { extractTextFromImage, cleanupOcrFiles } from "./ocr";
 import {
   saveLocalTransaction,
   findPotentialDuplicateRows,
@@ -23,6 +22,7 @@ import {
 } from "../db/sqlite";
 import { emitImportEvent } from "./importEvents";
 import { isAutoSaveEnabled } from "./importSettings";
+import { annotateLastShare } from "./shareIntakeService";
 import type {
   ParsedTransaction,
   SharedContent,
@@ -133,9 +133,10 @@ export async function processSharedContent(
     let text = content.text?.trim() ?? "";
 
     if (!text && content.files && content.files.length > 0) {
-      const ocrText = await extractTextFromImage(content.files[0]);
-      text = ocrText;
-      await cleanupSharedFiles(content.files);
+      const ocr = await extractTextFromImage(content.files[0]);
+      text = ocr.text;
+      annotateLastShare({ ocrDebug: ocr.debug, ocrText: text.slice(0, 1500) });
+      await cleanupOcrFiles(content.files);
     }
 
     if (!text) {
@@ -204,7 +205,6 @@ export async function processSharedContent(
     });
   }
 }
-
 /** Check a parsed result against the ledger and report duplicates. */
 export async function checkDuplicateForParsed(
   ctx: ImportContext,
@@ -231,17 +231,4 @@ export async function checkDuplicateForParsed(
 
   const rows = await findPotentialDuplicateRows(ctx.userId, candidate);
   return findDuplicate(candidate, rows);
-}
-
-/** Remove OCR temp files copied into the app cache by the share listener. */
-async function cleanupSharedFiles(files: string[]): Promise<void> {
-  for (const uri of files) {
-    try {
-      if (uri.startsWith(FileSystem.cacheDirectory ?? "")) {
-        await FileSystem.deleteAsync(uri, { idempotent: true });
-      }
-    } catch (e) {
-      // Temp cleanup is best-effort.
-    }
-  }
 }
